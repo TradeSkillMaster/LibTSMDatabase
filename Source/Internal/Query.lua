@@ -152,6 +152,7 @@ function DatabaseQuery.__private:__init()
 	self._stream = nil ---@type ReactiveStream|nil
 	self._fieldReaders = {} ---@type table<string,fun(uuid: number): any>
 	self._iteratorReaders = {} ---@type (fun(uuid: number): any)[]
+	self._predicate = nil ---@type (fun(uuid: number): boolean)?
 end
 
 function DatabaseQuery.__private:_Acquire(db)
@@ -562,6 +563,7 @@ function DatabaseQuery:End()
 	assert(self._currentClause ~= self._rootClause, "No current clause to end")
 	self._currentClause = self._currentClause:_EndSubClause()
 	assert(self._currentClause)
+	self._predicate = nil
 	return self
 end
 
@@ -1049,6 +1051,7 @@ function DatabaseQuery:ResetFilters()
 	self._rootClause = QueryClause.Get(self, nil, QueryClause.OPERATION.AND)
 	self._currentClause = self._rootClause
 	self._resultState = RESULT_STATE.STALE
+	self._predicate = nil
 	return self
 end
 
@@ -1270,6 +1273,7 @@ function DatabaseQuery.__private:_NewClause(operation, ...)
 	local newClause = QueryClause.Get(self, self._currentClause, operation, ...)
 	self._currentClause:_InsertSubClause(newClause)
 	self._resultState = RESULT_STATE.STALE
+	self._predicate = nil
 	return newClause
 end
 
@@ -1284,7 +1288,17 @@ function DatabaseQuery.__private:_NewVirtualField(field, func, argField, fieldTy
 end
 
 function DatabaseQuery.__private:_InvalidateFieldReaders()
+	self._predicate = nil
 	wipe(self._fieldReaders)
+end
+
+function DatabaseQuery.__private:_GetPredicate()
+	local predicate = self._predicate
+	if not predicate then
+		predicate = self._rootClause:_CompilePredicate()
+		self._predicate = predicate
+	end
+	return predicate
 end
 
 ---@private
@@ -1708,9 +1722,20 @@ function DatabaseQuery.__private:_AddResultRowsFromIndex(indexList, skipQuery, f
 		firstIndex, lastIndex = lastIndex, firstIndex
 		iterIncrement = -1
 	end
+	local predicate = not skipQuery and self:_GetPredicate() or nil
+	if predicate and not distinct and not self:_HasInnerJoin() then
+		for i = firstIndex, lastIndex, iterIncrement do
+			local uuid = indexList[i]
+			if predicate(uuid) then
+				result[resultIndex] = uuid
+				resultIndex = resultIndex + 1
+			end
+		end
+		return
+	end
 	for i = firstIndex, lastIndex, iterIncrement do
 		local uuid = indexList[i]
-		if includeAllRows or self:_ResultShouldIncludeRow(uuid, skipQuery, numJoinDBs, distinct) then
+		if includeAllRows or self:_ResultShouldIncludeRow(uuid, skipQuery, numJoinDBs, distinct, predicate) then
 			result[resultIndex] = uuid
 			resultIndex = resultIndex + 1
 		end
@@ -1722,15 +1747,34 @@ function DatabaseQuery.__private:_AddResultRowsCheckAll()
 	local distinct = self._distinct
 	local result = self._result
 	local resultIndex = #self._result + 1
+	local predicate = self:_GetPredicate()
+	if not distinct and not self:_HasInnerJoin() then
+		for _, uuid in self._db:_UUIDIterator() do
+			if predicate(uuid) then
+				result[resultIndex] = uuid
+				resultIndex = resultIndex + 1
+			end
+		end
+		return
+	end
 	for _, uuid in self._db:_UUIDIterator() do
-		if self:_ResultShouldIncludeRow(uuid, false, numJoinDBs, distinct) then
+		if self:_ResultShouldIncludeRow(uuid, false, numJoinDBs, distinct, predicate) then
 			result[resultIndex] = uuid
 			resultIndex = resultIndex + 1
 		end
 	end
 end
 
-function DatabaseQuery.__private:_ResultShouldIncludeRow(uuid, skipQuery, numJoinDBs, distinct)
+function DatabaseQuery.__private:_HasInnerJoin()
+	for i = 1, #self._joinTypes do
+		if self._joinTypes[i] == JOIN_TYPE.INNER then
+			return true
+		end
+	end
+	return false
+end
+
+function DatabaseQuery.__private:_ResultShouldIncludeRow(uuid, skipQuery, numJoinDBs, distinct, predicate)
 	for i = 1, numJoinDBs do
 		if self._joinTypes[i] == JOIN_TYPE.INNER then
 			local joinField = self._joinFields[i]
@@ -1741,7 +1785,11 @@ function DatabaseQuery.__private:_ResultShouldIncludeRow(uuid, skipQuery, numJoi
 		end
 	end
 	if not skipQuery then
-		if not self._rootClause:_IsTrue(uuid) then
+		if predicate then
+			if not predicate(uuid) then
+				return false
+			end
+		elseif not self._rootClause:_IsTrue(uuid) then
 			return false
 		end
 	end
