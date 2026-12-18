@@ -31,6 +31,7 @@ local private = {
 	sortTemp = {},
 }
 local HASH_VIRTUAL_FIELD_FUNC = newproxy(true)
+local MAX_ITERATOR_READERS = 6
 local ITERATOR_STATE = EnumType.New("DB_QUERY_ITER_STATE", {
 	IDLE = EnumType.NewValue(),
 	IN_PROGRESS = EnumType.NewValue(),
@@ -146,8 +147,11 @@ function DatabaseQuery.__private:__init()
 		return private.DatabaseQuerySortSingle(self, a, b, self._orderByAscending[2])
 	end
 	self._sortValueCache = {}
+	self._sortValueCaches = {} ---@type table<number,any>[]
 	self._resultDependencies = {}
 	self._stream = nil ---@type ReactiveStream|nil
+	self._fieldReaders = {} ---@type table<string,fun(uuid: number): any>
+	self._iteratorReaders = {} ---@type (fun(uuid: number): any)[]
 end
 
 function DatabaseQuery.__private:_Acquire(db)
@@ -926,10 +930,10 @@ end
 ---@return number|nil
 function DatabaseQuery:Min(field)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local reader = self:_GetFieldReader(field)
 	local result = nil
 	for _, uuid in ipairs(self._result) do
-		local value = self:_GetResultRowData(uuid, field)
-		result = min(result or math.huge, value)
+		result = min(result or math.huge, reader(uuid))
 	end
 	self:_DoAutoRelease()
 	return result
@@ -940,9 +944,10 @@ end
 ---@return number
 function DatabaseQuery:Sum(field)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local reader = self:_GetFieldReader(field)
 	local result = 0
 	for _, uuid in ipairs(self._result) do
-		result = result + self:_GetResultRowData(uuid, field)
+		result = result + reader(uuid)
 	end
 	self:_DoAutoRelease()
 	return result
@@ -954,10 +959,11 @@ end
 ---@param result table The results table
 function DatabaseQuery:GroupedSum(groupField, sumField, result)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local groupReader = self:_GetFieldReader(groupField)
+	local sumReader = self:_GetFieldReader(sumField)
 	for _, uuid in ipairs(self._result) do
-		local group = self:_GetResultRowData(uuid, groupField)
-		local value = self:_GetResultRowData(uuid, sumField)
-		result[group] = (result[group] or 0) + value
+		local group = groupReader(uuid)
+		result[group] = (result[group] or 0) + sumReader(uuid)
 	end
 	self:_DoAutoRelease()
 end
@@ -968,11 +974,11 @@ end
 ---@return number
 function DatabaseQuery:SumOfProduct(field1, field2)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local reader1 = self:_GetFieldReader(field1)
+	local reader2 = self:_GetFieldReader(field2)
 	local result = 0
 	for _, uuid in ipairs(self._result) do
-		local value1 = self:_GetResultRowData(uuid, field1)
-		local value2 = self:_GetResultRowData(uuid, field2)
-		result = result + value1 * value2
+		result = result + reader1(uuid) * reader2(uuid)
 	end
 	self:_DoAutoRelease()
 	return result
@@ -1274,6 +1280,76 @@ function DatabaseQuery.__private:_NewVirtualField(field, func, argField, fieldTy
 	self._virtualFieldType[field] = fieldType
 	self._virtualFieldDefault[field] = defaultValue
 	self._resultState = RESULT_STATE.STALE
+	self:_InvalidateFieldReaders()
+end
+
+function DatabaseQuery.__private:_InvalidateFieldReaders()
+	wipe(self._fieldReaders)
+end
+
+---@private
+---@param field string
+---@return fun(uuid: number): any
+function DatabaseQuery:_GetFieldReader(field)
+	local reader = self._fieldReaders[field]
+	if not reader then
+		reader = self:_CreateFieldReader(field)
+		self._fieldReaders[field] = reader
+	end
+	return reader
+end
+
+function DatabaseQuery.__private:_CreateFieldReader(field)
+	local virtualFieldFunc = self._virtualFieldFunc[field]
+	if virtualFieldFunc then
+		local argField = self._virtualFieldArgField[field]
+		if virtualFieldFunc ~= HASH_VIRTUAL_FIELD_FUNC and type(argField) ~= "table" then
+			local argReader = self:_GetFieldReader(argField)
+			local fieldType = self._virtualFieldType[field]
+			local defaultValue = self._virtualFieldDefault[field]
+			return function(uuid)
+				local value = virtualFieldFunc(argReader(uuid))
+				if value == nil then
+					value = defaultValue
+				end
+				if type(value) ~= fieldType then
+					error(format("Virtual field value not the correct type (%s, %s)", tostring(value), field))
+				end
+				return value
+			end
+		end
+	elseif #self._joinDBs == 0 or self._db:_HasField(field) then
+		local reader = self._db:_GetFieldReader(field)
+		if reader then
+			return reader
+		end
+	else
+		local joinIndex, numMatches = nil, 0
+		for i = 1, #self._joinDBs do
+			local isAggregate = self._aggregateJoinQueries[i] and true or false
+			if (isAggregate and field == self._joinForeignFields[i]) or (not isAggregate and self._joinDBs[i]:_HasField(field)) then
+				joinIndex = i
+				numMatches = numMatches + 1
+			end
+		end
+		if joinIndex and numMatches == 1 and not self._aggregateJoinQueries[joinIndex] then
+			local joinDB = self._joinDBs[joinIndex]
+			local foreignReader = joinDB:_GetFieldReader(field)
+			if foreignReader then
+				local localReader = self:_GetFieldReader(self._joinFields[joinIndex])
+				local uniques = joinDB:_GetUniqueLookup(self._joinForeignFields[joinIndex])
+				return function(uuid)
+					local foreignUUID = uniques[localReader(uuid)]
+					if foreignUUID then
+						return foreignReader(foreignUUID)
+					end
+				end
+			end
+		end
+	end
+	return function(uuid)
+		return self:_GetResultRowData(uuid, field)
+	end
 end
 
 function DatabaseQuery.__private:_WipeResults()
@@ -1533,8 +1609,9 @@ function DatabaseQuery.__private:_SortResults()
 	if #self._orderBy == 1 then
 		assert(not skipFirstOrderBy)
 		assert(not next(self._sortValueCache))
+		local reader = self:_GetFieldReader(self._orderBy[1])
 		for _, uuid in ipairs(self._result) do
-			self._sortValueCache[uuid] = Util.ToIndexValue(self:_GetResultRowData(uuid, self._orderBy[1]))
+			self._sortValueCache[uuid] = Util.ToIndexValue(reader(uuid))
 		end
 		Table.Sort(self._result, self._singleSortWrapper)
 		wipe(self._sortValueCache)
@@ -1542,12 +1619,14 @@ function DatabaseQuery.__private:_SortResults()
 		-- The result is already ordered by the first orderBy field, so iterate through it
 		-- and sort each group of results where the first orderBy field is the same
 		assert(not next(self._sortValueCache) and not next(private.sortTemp))
+		local firstReader = self:_GetFieldReader(self._orderBy[1])
+		local secondReader = self:_GetFieldReader(self._orderBy[2])
 		local subsetLen = 0
 		local currentSortValue = nil
 		for i = 1, #self._result do
 			local uuid = self._result[i]
-			local sortValue = Util.ToIndexValue(self:_GetResultRowData(uuid, self._orderBy[1]))
-			self._sortValueCache[uuid] = Util.ToIndexValue(self:_GetResultRowData(uuid, self._orderBy[2]))
+			local sortValue = Util.ToIndexValue(firstReader(uuid))
+			self._sortValueCache[uuid] = Util.ToIndexValue(secondReader(uuid))
 			if sortValue ~= currentSortValue then
 				-- The first sort value changed, so we're now in a new group
 				if subsetLen > 1 then
@@ -1578,7 +1657,17 @@ function DatabaseQuery.__private:_SortResults()
 		Table.WipeAndDeallocate(private.sortTemp)
 		wipe(self._sortValueCache)
 	else
+		local caches = self._sortValueCaches
+		for i = 1, #self._orderBy do
+			local cache = {}
+			local reader = self:_GetFieldReader(self._orderBy[i])
+			for _, uuid in ipairs(self._result) do
+				cache[uuid] = Util.ToIndexValue(reader(uuid))
+			end
+			caches[i] = cache
+		end
 		Table.Sort(self._result, self._genericSortWrapper)
+		wipe(caches)
 	end
 end
 
@@ -1806,6 +1895,7 @@ function DatabaseQuery.__private:_JoinHelper(joinType, db, field, foreignField, 
 	tinsert(self._joinForeignFields, foreignField)
 	tinsert(self._aggregateJoinQueries, aggregateQuery or false)
 	self._resultState = RESULT_STATE.STALE
+	self:_InvalidateFieldReaders()
 end
 
 function DatabaseQuery.__private:_GetSmartMapReader(map)
@@ -1835,6 +1925,7 @@ function DatabaseQuery.__private:_ResultIteratorCleanup()
 	self._iteratorState = ITERATOR_STATE.IDLE
 	self._iteratorType = ITERATOR_TYPE.UNOPTIMIZED
 	self._iteratorIndex = nil
+	wipe(self._iteratorReaders)
 	self:_DoAutoRelease()
 end
 
@@ -1870,10 +1961,18 @@ function DatabaseQuery.__private:_ResetJoinsAndVirtualFields()
 	wipe(self._virtualFieldArgField)
 	wipe(self._virtualFieldType)
 	wipe(self._virtualFieldDefault)
+	self:_InvalidateFieldReaders()
 end
 
 function DatabaseQuery.__private:_SetIteratorType(...)
-	if select("#", ...) == 0 then
+	local numFields = select("#", ...)
+	if numFields <= MAX_ITERATOR_READERS then
+		local readers = self._iteratorReaders
+		for i = 1, numFields do
+			readers[i] = self:_GetFieldReader((select(i, ...)))
+		end
+	end
+	if numFields == 0 then
 		self._iteratorType = ITERATOR_TYPE.NO_FIELDS
 		return
 	end
@@ -1929,10 +2028,11 @@ function private.DatabaseQuerySortSingle(self, aUUID, bUUID, isAscending)
 end
 
 function private.DatabaseQuerySortGeneric(self, aUUID, bUUID)
+	local caches = self._sortValueCaches
 	for i = 1, #self._orderBy do
-		local orderByField = self._orderBy[i]
-		local aValue = Util.ToIndexValue(self:_GetResultRowData(aUUID, orderByField))
-		local bValue = Util.ToIndexValue(self:_GetResultRowData(bUUID, orderByField))
+		local cache = caches[i]
+		local aValue = cache[aUUID]
+		local bValue = cache[bUUID]
 		if aValue == bValue then
 			-- continue looping
 		elseif aValue == nil then
@@ -1959,6 +2059,21 @@ function private.QueryResultIterator(self, _, ...)
 		return
 	elseif self._iteratorState ~= ITERATOR_STATE.IN_PROGRESS and self._iteratorState ~= ITERATOR_STATE.IN_PROGRESS_CAN_ABORT then
 		error("Invalid iteratorState: "..tostring(self._iteratorState))
+	end
+	local readers = self._iteratorReaders
+	local numReaders = #readers
+	if numReaders == 1 then
+		return uuid, readers[1](uuid)
+	elseif numReaders == 2 then
+		return uuid, readers[1](uuid), readers[2](uuid)
+	elseif numReaders == 3 then
+		return uuid, readers[1](uuid), readers[2](uuid), readers[3](uuid)
+	elseif numReaders == 4 then
+		return uuid, readers[1](uuid), readers[2](uuid), readers[3](uuid), readers[4](uuid)
+	elseif numReaders == 5 then
+		return uuid, readers[1](uuid), readers[2](uuid), readers[3](uuid), readers[4](uuid), readers[5](uuid)
+	elseif numReaders == 6 then
+		return uuid, readers[1](uuid), readers[2](uuid), readers[3](uuid), readers[4](uuid), readers[5](uuid), readers[6](uuid)
 	end
 	if self._iteratorType == ITERATOR_TYPE.NO_FIELDS then
 		return uuid

@@ -93,6 +93,7 @@ function DatabaseTable.__private:__init(schema)
 	self._smartMapInputFields = {}
 	self._smartMapReaderLookup = {} ---@type table<string,SmartMapReader?>
 	self._listData = nil ---@type {nextIndex: number}|any[]|nil
+	self._fieldReaders = {} ---@type table<string,(fun(uuid: number): any)?>
 
 	-- Process all the fields and grab the indexFields for further processing
 	assert(not next(private.indexTemp))
@@ -138,8 +139,47 @@ function DatabaseTable.__private:__init(schema)
 	end
 	wipe(private.indexTemp)
 
+	for fieldName in pairs(self._fieldTypeLookup) do
+		self._fieldReaders[fieldName] = self:_CreateFieldReader(fieldName)
+	end
+
 	if private.createCallback then
 		private.createCallback(self, schema)
+	end
+end
+
+function DatabaseTable.__private:_CreateFieldReader(field)
+	local data = self._data
+	local offsets = self._uuidToDataOffsetLookup
+	local smartMapReader = self._smartMapReaderLookup[field]
+	if smartMapReader then
+		local inputOffset = self._fieldOffsetLookup[self._smartMapInputLookup[field]] - 1
+		return function(uuid)
+			local offset = offsets[uuid]
+			if not offset then
+				error("Invalid UUID: "..tostring(uuid))
+			end
+			return smartMapReader[data[offset + inputOffset]]
+		end
+	end
+	local fieldOffset = self._fieldOffsetLookup[field] - 1
+	local listData = self._listData
+	if listData and LIST_FIELD_ENTRY_TYPE_LOOKUP[self._fieldTypeLookup[field]] then
+		return function(uuid)
+			local offset = offsets[uuid]
+			if not offset then
+				error("Invalid UUID: "..tostring(uuid))
+			end
+			local dataIndex = data[offset + fieldOffset]
+			return Iterator.Acquire(private.ListDataIterator, listData, dataIndex, dataIndex + listData[dataIndex])
+		end
+	end
+	return function(uuid)
+		local offset = offsets[uuid]
+		if not offset then
+			error("Invalid UUID: "..tostring(uuid))
+		end
+		return data[offset + fieldOffset]
 	end
 end
 
@@ -329,10 +369,11 @@ function DatabaseTable:GetRowFields(uuid, ...)
 	-- Get up to 4 fields at a time - recursing as needed for more
 	local numFields = select("#", ...)
 	local field1, field2, field3, field4 = ...
-	local value1 = numFields >= 1 and self:_GetRowField(uuid, field1)
-	local value2 = numFields >= 2 and self:_GetRowField(uuid, field2)
-	local value3 = numFields >= 3 and self:_GetRowField(uuid, field3)
-	local value4 = numFields >= 4 and self:_GetRowField(uuid, field4)
+	local fieldReaders = self._fieldReaders
+	local value1 = numFields >= 1 and private.GetFieldReader(fieldReaders, field1)(uuid)
+	local value2 = numFields >= 2 and private.GetFieldReader(fieldReaders, field2)(uuid)
+	local value3 = numFields >= 3 and private.GetFieldReader(fieldReaders, field3)(uuid)
+	local value4 = numFields >= 4 and private.GetFieldReader(fieldReaders, field4)(uuid)
 	if numFields == 1 then
 		return value1
 	elseif numFields == 2 then
@@ -983,6 +1024,20 @@ function DatabaseTable:_IsSmartMapField(field)
 end
 
 ---@private
+---@param field string
+---@return (fun(uuid: number): any)?
+function DatabaseTable:_GetFieldReader(field)
+	return self._fieldReaders[field]
+end
+
+---@private
+---@param field string
+---@return table<any,number>
+function DatabaseTable:_GetUniqueLookup(field)
+	return self._uniques[field]
+end
+
+---@private
 function DatabaseTable:_ContainsUUID(uuid)
 	return self._uuidToDataOffsetLookup[uuid] and true or false
 end
@@ -1164,7 +1219,25 @@ end
 
 function DatabaseTable.__private:_IndexListInsert(field, uuid)
 	local list = self._indexLists[field]
-	local _, insertIndex = BinarySearch.Raw(#list, self:_GetRowIndexValue(uuid, field), private.IndexValueFunc, self, field)
+	local reader = private.GetFieldReader(self._fieldReaders, field)
+	local toIndexValue = Util.ToIndexValue
+	local indexValue = toIndexValue(reader(uuid))
+	local insertIndex = 1
+	local low, high = 1, #list
+	while low <= high do
+		local sum = low + high
+		local mid = (sum - (sum % 2)) / 2
+		local rowValue = toIndexValue(reader(list[mid]))
+		if rowValue == indexValue then
+			insertIndex = mid
+			break
+		elseif rowValue < indexValue then
+			low = mid + 1
+		else
+			high = mid - 1
+		end
+		insertIndex = low
+	end
 	tinsert(list, insertIndex, uuid)
 end
 
@@ -1420,28 +1493,7 @@ end
 
 ---@private
 function DatabaseTable:_GetRowField(uuid, field)
-	local smartMapReader = self._smartMapReaderLookup[field]
-	if smartMapReader then
-		return smartMapReader[self:_GetRowField(uuid, self._smartMapInputLookup[field])]
-	end
-	local dataOffset = self._uuidToDataOffsetLookup[uuid]
-	local fieldOffset = self._fieldOffsetLookup[field]
-	if not dataOffset then
-		error("Invalid UUID: "..tostring(uuid))
-	elseif not fieldOffset then
-		error("Invalid field: "..tostring(field))
-	end
-	local result = self._data[dataOffset + fieldOffset - 1]
-	if result == nil then
-		error("Failed to get row data")
-	end
-	if self:_IsListField(field) then
-		assert(self._listData)
-		local len = self._listData[result]
-		return Iterator.Acquire(private.ListDataIterator, self._listData, result, result + len)
-	else
-		return result
-	end
+	return private.GetFieldReader(self._fieldReaders, field)(uuid)
 end
 
 ---@private
@@ -1514,9 +1566,15 @@ function private.DeallocateIndexRebuildTemp()
 	Table.WipeAndDeallocate(private.distinctIndexValuesTemp)
 end
 
-function private.IndexValueFunc(index, db, field)
-	local uuid = db._indexLists[field][index]
-	return db:_GetRowIndexValue(uuid, field)
+---@param fieldReaders table<string,(fun(uuid: number): any)?>
+---@param field string
+---@return fun(uuid: number): any
+function private.GetFieldReader(fieldReaders, field)
+	local reader = fieldReaders[field]
+	if not reader then
+		error("Invalid field: "..tostring(field))
+	end
+	return reader
 end
 
 function private.TrigramValueFunc(uuid, db, field)
