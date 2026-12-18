@@ -146,6 +146,7 @@ function DatabaseQuery.__private:__init()
 		return private.DatabaseQuerySortSingle(self, a, b, self._orderByAscending[2])
 	end
 	self._sortValueCache = {}
+	self._sortValueCaches = {} ---@type table<number,any>[]
 	self._resultDependencies = {}
 	self._stream = nil ---@type ReactiveStream|nil
 end
@@ -926,9 +927,10 @@ end
 ---@return number|nil
 function DatabaseQuery:Min(field)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local reader = self:_GetLocalFieldReader(field)
 	local result = nil
 	for _, uuid in ipairs(self._result) do
-		local value = self:_GetResultRowData(uuid, field)
+		local value = private.GetResultFieldValue(self, reader, uuid, field)
 		result = min(result or math.huge, value)
 	end
 	self:_DoAutoRelease()
@@ -940,9 +942,10 @@ end
 ---@return number
 function DatabaseQuery:Sum(field)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local reader = self:_GetLocalFieldReader(field)
 	local result = 0
 	for _, uuid in ipairs(self._result) do
-		result = result + self:_GetResultRowData(uuid, field)
+		result = result + private.GetResultFieldValue(self, reader, uuid, field)
 	end
 	self:_DoAutoRelease()
 	return result
@@ -954,9 +957,11 @@ end
 ---@param result table The results table
 function DatabaseQuery:GroupedSum(groupField, sumField, result)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local groupReader = self:_GetLocalFieldReader(groupField)
+	local sumReader = self:_GetLocalFieldReader(sumField)
 	for _, uuid in ipairs(self._result) do
-		local group = self:_GetResultRowData(uuid, groupField)
-		local value = self:_GetResultRowData(uuid, sumField)
+		local group = private.GetResultFieldValue(self, groupReader, uuid, groupField)
+		local value = private.GetResultFieldValue(self, sumReader, uuid, sumField)
 		result[group] = (result[group] or 0) + value
 	end
 	self:_DoAutoRelease()
@@ -968,10 +973,12 @@ end
 ---@return number
 function DatabaseQuery:SumOfProduct(field1, field2)
 	self:_Execute(EXECUTE_TYPE.UNORDERED)
+	local reader1 = self:_GetLocalFieldReader(field1)
+	local reader2 = self:_GetLocalFieldReader(field2)
 	local result = 0
 	for _, uuid in ipairs(self._result) do
-		local value1 = self:_GetResultRowData(uuid, field1)
-		local value2 = self:_GetResultRowData(uuid, field2)
+		local value1 = private.GetResultFieldValue(self, reader1, uuid, field1)
+		local value2 = private.GetResultFieldValue(self, reader2, uuid, field2)
 		result = result + value1 * value2
 	end
 	self:_DoAutoRelease()
@@ -1533,8 +1540,10 @@ function DatabaseQuery.__private:_SortResults()
 	if #self._orderBy == 1 then
 		assert(not skipFirstOrderBy)
 		assert(not next(self._sortValueCache))
+		local field = self._orderBy[1]
+		local reader = self:_GetLocalFieldReader(field)
 		for _, uuid in ipairs(self._result) do
-			self._sortValueCache[uuid] = Util.ToIndexValue(self:_GetResultRowData(uuid, self._orderBy[1]))
+			self._sortValueCache[uuid] = Util.ToIndexValue(private.GetResultFieldValue(self, reader, uuid, field))
 		end
 		Table.Sort(self._result, self._singleSortWrapper)
 		wipe(self._sortValueCache)
@@ -1542,12 +1551,15 @@ function DatabaseQuery.__private:_SortResults()
 		-- The result is already ordered by the first orderBy field, so iterate through it
 		-- and sort each group of results where the first orderBy field is the same
 		assert(not next(self._sortValueCache) and not next(private.sortTemp))
+		local firstField, secondField = self._orderBy[1], self._orderBy[2]
+		local firstReader = self:_GetLocalFieldReader(firstField)
+		local secondReader = self:_GetLocalFieldReader(secondField)
 		local subsetLen = 0
 		local currentSortValue = nil
 		for i = 1, #self._result do
 			local uuid = self._result[i]
-			local sortValue = Util.ToIndexValue(self:_GetResultRowData(uuid, self._orderBy[1]))
-			self._sortValueCache[uuid] = Util.ToIndexValue(self:_GetResultRowData(uuid, self._orderBy[2]))
+			local sortValue = Util.ToIndexValue(private.GetResultFieldValue(self, firstReader, uuid, firstField))
+			self._sortValueCache[uuid] = Util.ToIndexValue(private.GetResultFieldValue(self, secondReader, uuid, secondField))
 			if sortValue ~= currentSortValue then
 				-- The first sort value changed, so we're now in a new group
 				if subsetLen > 1 then
@@ -1578,7 +1590,23 @@ function DatabaseQuery.__private:_SortResults()
 		Table.WipeAndDeallocate(private.sortTemp)
 		wipe(self._sortValueCache)
 	else
+		local caches = self._sortValueCaches
+		for i = 1, #self._orderBy do
+			local field = self._orderBy[i]
+			local reader = self:_GetLocalFieldReader(field)
+			local cache = caches[i]
+			if not cache then
+				cache = {}
+				caches[i] = cache
+			end
+			for _, uuid in ipairs(self._result) do
+				cache[uuid] = Util.ToIndexValue(private.GetResultFieldValue(self, reader, uuid, field))
+			end
+		end
 		Table.Sort(self._result, self._genericSortWrapper)
+		for i = 1, #self._orderBy do
+			wipe(caches[i])
+		end
 	end
 end
 
@@ -1664,6 +1692,16 @@ function DatabaseQuery.__private:_ResultShouldIncludeRow(uuid, skipQuery, numJoi
 		self._iterDistinctUsed[distinctValue] = true
 	end
 	return true
+end
+
+---@private
+---@param field string
+---@return (fun(uuid: number): any)?
+function DatabaseQuery:_GetLocalFieldReader(field)
+	if self._virtualFieldFunc[field] or (#self._joinDBs > 0 and not self._db:_HasField(field)) then
+		return nil
+	end
+	return self._db:_GetFieldReader(field)
 end
 
 ---@private
@@ -1928,11 +1966,18 @@ function private.DatabaseQuerySortSingle(self, aUUID, bUUID, isAscending)
 	end
 end
 
+function private.GetResultFieldValue(self, reader, uuid, field)
+	if reader then
+		return reader(uuid)
+	end
+	return self:_GetResultRowData(uuid, field)
+end
+
 function private.DatabaseQuerySortGeneric(self, aUUID, bUUID)
+	local caches = self._sortValueCaches
 	for i = 1, #self._orderBy do
-		local orderByField = self._orderBy[i]
-		local aValue = Util.ToIndexValue(self:_GetResultRowData(aUUID, orderByField))
-		local bValue = Util.ToIndexValue(self:_GetResultRowData(bUUID, orderByField))
+		local aValue = caches[i][aUUID]
+		local bValue = caches[i][bUUID]
 		if aValue == bValue then
 			-- continue looping
 		elseif aValue == nil then
