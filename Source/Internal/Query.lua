@@ -70,6 +70,7 @@ local ITERATOR_TYPE = EnumType.New("DB_QUERY_ITERATOR_TYPE", {
 	LOCAL_SIMPLE_FIELDS = EnumType.NewValue(),
 	LOCAL_FIELDS = EnumType.NewValue(),
 })
+local POOLED_MAX_RESULT_COUNT = 1000
 
 ---@diagnostic disable: invisible
 
@@ -123,6 +124,7 @@ function DatabaseQuery.__private:__init()
 	self._result = {
 		count = 0,
 	}
+	self._peakResultCount = 0
 	self._iterDistinctUsed = {}
 	self._autoRelease = false
 	self._autoPause = false
@@ -184,6 +186,12 @@ function DatabaseQuery.__private:_Release()
 	wipe(self._clauseFields)
 	self._autoRelease = false
 	self._autoPause = false
+	if self._peakResultCount > POOLED_MAX_RESULT_COUNT then
+		self._result = { count = 0 }
+		self._sortValueCache = {}
+		self._iterDistinctUsed = {}
+	end
+	self._peakResultCount = 0
 	self:_WipeResults()
 	self._resultState = RESULT_STATE.WIPED
 	wipe(self._resultDependencies)
@@ -1525,6 +1533,7 @@ function DatabaseQuery.__private:_PopulateResults()
 		assert(self._result.count == #self._result)
 	end
 	self._result.count = #self._result
+	self._peakResultCount = max(self._peakResultCount, self._result.count)
 	return sortNeeded
 end
 
