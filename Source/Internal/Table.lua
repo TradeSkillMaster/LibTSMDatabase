@@ -149,38 +149,31 @@ function DatabaseTable.__private:__init(schema)
 end
 
 function DatabaseTable.__private:_CreateFieldReader(field)
-	local data = self._data
-	local offsets = self._uuidToDataOffsetLookup
 	local smartMapReader = self._smartMapReaderLookup[field]
 	if smartMapReader then
-		local inputOffset = self._fieldOffsetLookup[self._smartMapInputLookup[field]] - 1
+		local inputReader = self:_CreateFieldReader(self._smartMapInputLookup[field])
 		return function(uuid)
-			local offset = offsets[uuid]
-			if not offset then
-				error("Invalid UUID: "..tostring(uuid))
-			end
-			return smartMapReader[data[offset + inputOffset]]
+			return smartMapReader[inputReader(uuid)]
 		end
 	end
+	local data = self._data
+	local offsets = self._uuidToDataOffsetLookup
 	local fieldOffset = self._fieldOffsetLookup[field] - 1
-	local listData = self._listData
-	if listData and LIST_FIELD_ENTRY_TYPE_LOOKUP[self._fieldTypeLookup[field]] then
-		return function(uuid)
-			local offset = offsets[uuid]
-			if not offset then
-				error("Invalid UUID: "..tostring(uuid))
-			end
-			local dataIndex = data[offset + fieldOffset]
-			return Iterator.Acquire(private.ListDataIterator, listData, dataIndex, dataIndex + listData[dataIndex])
-		end
-	end
-	return function(uuid)
+	local function ReadStoredValue(uuid)
 		local offset = offsets[uuid]
 		if not offset then
 			error("Invalid UUID: "..tostring(uuid))
 		end
 		return data[offset + fieldOffset]
 	end
+	local listData = self._listData
+	if listData and LIST_FIELD_ENTRY_TYPE_LOOKUP[self._fieldTypeLookup[field]] then
+		return function(uuid)
+			local dataIndex = ReadStoredValue(uuid)
+			return Iterator.Acquire(private.ListDataIterator, listData, dataIndex, dataIndex + listData[dataIndex])
+		end
+	end
+	return ReadStoredValue
 end
 
 function DatabaseTable:__tostring()
@@ -1031,13 +1024,6 @@ function DatabaseTable:_GetFieldReader(field)
 end
 
 ---@private
----@param field string
----@return table<any,number>
-function DatabaseTable:_GetUniqueLookup(field)
-	return self._uniques[field]
-end
-
----@private
 function DatabaseTable:_ContainsUUID(uuid)
 	return self._uuidToDataOffsetLookup[uuid] and true or false
 end
@@ -1219,25 +1205,7 @@ end
 
 function DatabaseTable.__private:_IndexListInsert(field, uuid)
 	local list = self._indexLists[field]
-	local reader = private.GetFieldReader(self._fieldReaders, field)
-	local toIndexValue = Util.ToIndexValue
-	local indexValue = toIndexValue(reader(uuid))
-	local insertIndex = 1
-	local low, high = 1, #list
-	while low <= high do
-		local sum = low + high
-		local mid = (sum - (sum % 2)) / 2
-		local rowValue = toIndexValue(reader(list[mid]))
-		if rowValue == indexValue then
-			insertIndex = mid
-			break
-		elseif rowValue < indexValue then
-			low = mid + 1
-		else
-			high = mid - 1
-		end
-		insertIndex = low
-	end
+	local _, insertIndex = BinarySearch.Raw(#list, self:_GetRowIndexValue(uuid, field), private.IndexValueFunc, self, field)
 	tinsert(list, insertIndex, uuid)
 end
 
@@ -1575,6 +1543,11 @@ function private.GetFieldReader(fieldReaders, field)
 		error("Invalid field: "..tostring(field))
 	end
 	return reader
+end
+
+function private.IndexValueFunc(index, db, field)
+	local uuid = db._indexLists[field][index]
+	return db:_GetRowIndexValue(uuid, field)
 end
 
 function private.TrigramValueFunc(uuid, db, field)

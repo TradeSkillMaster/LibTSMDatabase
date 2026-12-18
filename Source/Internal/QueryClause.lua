@@ -214,10 +214,10 @@ function DatabaseQueryClause:_CompilePredicate()
 	end
 	local value = self._value
 	local field = self._field
-	if not field or value == Util.CONSTANTS.OTHER_FIELD_QUERY_PARAM or operation == OPERATION.LIST_CONTAINS then
+	local reader = field and value ~= Util.CONSTANTS.OTHER_FIELD_QUERY_PARAM and operation ~= OPERATION.LIST_CONTAINS and self._query:_GetLocalFieldReader(field) or nil
+	if not reader then
 		return self:__closure("_IsTrue")
 	end
-	local reader = self._query:_GetFieldReader(field)
 	if value == Util.CONSTANTS.BOUND_QUERY_PARAM then
 		local clause = self
 		if operation == OPERATION.EQUAL then
