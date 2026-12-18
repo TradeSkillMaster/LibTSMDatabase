@@ -197,6 +197,80 @@ function DatabaseQueryClause:_EndSubClause()
 	return parent
 end
 
+---@private
+---@return fun(uuid: number): boolean
+function DatabaseQueryClause:_CompilePredicate()
+	local operation = self._operation
+	if operation == OPERATION.AND or operation == OPERATION.OR then
+		local predicates = {}
+		for i = 1, #self._subClauses do
+			predicates[i] = self._subClauses[i]:_CompilePredicate()
+		end
+		if operation == OPERATION.AND then
+			return private.CombineAnd(predicates)
+		else
+			return private.CombineOr(predicates)
+		end
+	end
+	local value = self._value
+	local field = self._field
+	local reader = field and value ~= Util.CONSTANTS.OTHER_FIELD_QUERY_PARAM and operation ~= OPERATION.LIST_CONTAINS and self._query:_GetLocalFieldReader(field) or nil
+	if not reader then
+		return self:__closure("_IsTrue")
+	end
+	if value == Util.CONSTANTS.BOUND_QUERY_PARAM then
+		local clause = self
+		if operation == OPERATION.EQUAL then
+			return function(uuid) return reader(uuid) == clause._boundValue end
+		elseif operation == OPERATION.NOT_EQUAL then
+			return function(uuid) return reader(uuid) ~= clause._boundValue end
+		elseif operation == OPERATION.LESS then
+			return function(uuid) return reader(uuid) < clause._boundValue end
+		elseif operation == OPERATION.LESS_OR_EQUAL then
+			return function(uuid) return reader(uuid) <= clause._boundValue end
+		elseif operation == OPERATION.GREATER then
+			return function(uuid) return reader(uuid) > clause._boundValue end
+		elseif operation == OPERATION.GREATER_OR_EQUAL then
+			return function(uuid) return reader(uuid) >= clause._boundValue end
+		else
+			return self:__closure("_IsTrue")
+		end
+	end
+	if operation == OPERATION.EQUAL then
+		return function(uuid) return reader(uuid) == value end
+	elseif operation == OPERATION.NOT_EQUAL then
+		return function(uuid) return reader(uuid) ~= value end
+	elseif operation == OPERATION.LESS then
+		return function(uuid) return reader(uuid) < value end
+	elseif operation == OPERATION.LESS_OR_EQUAL then
+		return function(uuid) return reader(uuid) <= value end
+	elseif operation == OPERATION.GREATER then
+		return function(uuid) return reader(uuid) > value end
+	elseif operation == OPERATION.GREATER_OR_EQUAL then
+		return function(uuid) return reader(uuid) >= value end
+	elseif operation == OPERATION.MATCHES and value then
+		return function(uuid) return strfind(strlower(reader(uuid)), value) and true or false end
+	elseif operation == OPERATION.CONTAINS and value then
+		return function(uuid) return strfind(strlower(reader(uuid)), value, 1, true) and true or false end
+	elseif operation == OPERATION.STARTS_WITH and value then
+		local len = #value
+		return function(uuid) return strsub(strlower(reader(uuid)), 1, len) == value end
+	elseif operation == OPERATION.IS_NIL then
+		return function(uuid) return reader(uuid) == nil end
+	elseif operation == OPERATION.IS_NOT_NIL then
+		return function(uuid) return reader(uuid) ~= nil end
+	elseif operation == OPERATION.FUNCTION then
+		local extraArg = self._extraArg
+		return function(uuid) return value(reader(uuid), extraArg) and true or false end
+	elseif operation == OPERATION.IN_TABLE and value then
+		return function(uuid) return value[reader(uuid)] ~= nil end
+	elseif operation == OPERATION.NOT_IN_TABLE and value then
+		return function(uuid) return value[reader(uuid)] == nil end
+	else
+		return self:__closure("_IsTrue")
+	end
+end
+
 function DatabaseQueryClause:_IsTrue(uuid)
 	local value = self._value
 	if value == Util.CONSTANTS.BOUND_QUERY_PARAM then
@@ -478,4 +552,67 @@ end
 
 function DatabaseQueryClause:_IsConditinal()
 	return self._operation == OPERATION.IF
+end
+
+
+
+-- ============================================================================
+-- Private Helper Functions
+-- ============================================================================
+
+function private.AlwaysTrue()
+	return true
+end
+
+function private.AlwaysFalse()
+	return false
+end
+
+function private.CombineAnd(predicates)
+	local numPredicates = #predicates
+	if numPredicates == 0 then
+		return private.AlwaysTrue
+	elseif numPredicates == 1 then
+		return predicates[1]
+	elseif numPredicates == 2 then
+		local p1, p2 = predicates[1], predicates[2]
+		return function(uuid) return p1(uuid) and p2(uuid) end
+	elseif numPredicates == 3 then
+		local p1, p2, p3 = predicates[1], predicates[2], predicates[3]
+		return function(uuid) return p1(uuid) and p2(uuid) and p3(uuid) end
+	elseif numPredicates == 4 then
+		local p1, p2, p3, p4 = predicates[1], predicates[2], predicates[3], predicates[4]
+		return function(uuid) return p1(uuid) and p2(uuid) and p3(uuid) and p4(uuid) end
+	end
+	return function(uuid)
+		for i = 1, numPredicates do
+			if not predicates[i](uuid) then
+				return false
+			end
+		end
+		return true
+	end
+end
+
+function private.CombineOr(predicates)
+	local numPredicates = #predicates
+	if numPredicates == 0 then
+		return private.AlwaysFalse
+	elseif numPredicates == 1 then
+		return predicates[1]
+	elseif numPredicates == 2 then
+		local p1, p2 = predicates[1], predicates[2]
+		return function(uuid) return p1(uuid) or p2(uuid) end
+	elseif numPredicates == 3 then
+		local p1, p2, p3 = predicates[1], predicates[2], predicates[3]
+		return function(uuid) return p1(uuid) or p2(uuid) or p3(uuid) end
+	end
+	return function(uuid)
+		for i = 1, numPredicates do
+			if predicates[i](uuid) then
+				return true
+			end
+		end
+		return false
+	end
 end
