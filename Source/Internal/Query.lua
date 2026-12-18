@@ -29,6 +29,8 @@ local private = {
 	},
 	resultTemp = {},
 	sortTemp = {},
+	sortReadersTemp = {},
+	sortBestValuesTemp = {},
 }
 local HASH_VIRTUAL_FIELD_FUNC = newproxy(true)
 local ITERATOR_STATE = EnumType.New("DB_QUERY_ITER_STATE", {
@@ -876,13 +878,8 @@ end
 ---@param ... string Fields to get
 ---@return ...any
 function DatabaseQuery:GetNthResult(n, ...)
-	self:_Execute()
+	local uuid = self:_GetNthResultUUID(n)
 	assert(self._iteratorState == ITERATOR_STATE.IDLE)
-	if self._result.count < n then
-		self:_DoAutoRelease()
-		return
-	end
-	local uuid = self._result[n]
 	if not uuid or select("#", ...) == 0 then
 		self:_DoAutoRelease()
 		return
@@ -896,13 +893,8 @@ end
 ---@param ... string Fields to get
 ---@return (number uuid, ...any)|(nil)
 function DatabaseQuery:GetNthResultWithUUID(n, ...)
-	self:_Execute()
+	local uuid = self:_GetNthResultUUID(n)
 	assert(self._iteratorState == ITERATOR_STATE.IDLE)
-	if self._result.count < n then
-		self:_DoAutoRelease()
-		return nil
-	end
-	local uuid = self._result[n]
 	if not uuid or select("#", ...) == 0 then
 		self:_DoAutoRelease()
 		return uuid
@@ -1608,6 +1600,59 @@ function DatabaseQuery.__private:_SortResults()
 			wipe(caches[i])
 		end
 	end
+end
+
+function DatabaseQuery.__private:_GetNthResultUUID(n)
+	if n == 1 and #self._orderBy > 0 then
+		self:_Execute(EXECUTE_TYPE.UNORDERED)
+		if self._resultState == RESULT_STATE.POPULATED then
+			return self:_GetFirstSortedResultUUID()
+		end
+	end
+	self:_Execute()
+	if self._result.count < n then
+		return nil
+	end
+	return self._result[n]
+end
+
+function DatabaseQuery.__private:_GetFirstSortedResultUUID()
+	local result = self._result
+	local bestUUID = result[1]
+	if not bestUUID then
+		return nil
+	end
+	local orderBy = self._orderBy
+	local ascending = self._orderByAscending
+	local numOrderBy = #orderBy
+	local readers = private.sortReadersTemp
+	local bestValues = private.sortBestValuesTemp
+	for i = 1, numOrderBy do
+		readers[i] = self:_GetLocalFieldReader(orderBy[i])
+		bestValues[i] = Util.ToIndexValue(private.GetResultFieldValue(self, readers[i], bestUUID, orderBy[i]))
+	end
+	for i = 2, #result do
+		local uuid = result[i]
+		for j = 1, numOrderBy do
+			local value = Util.ToIndexValue(private.GetResultFieldValue(self, readers[j], uuid, orderBy[j]))
+			local bestValue = bestValues[j]
+			if value ~= bestValue then
+				if bestValue == nil or (value ~= nil and (ascending[j] and value < bestValue or (not ascending[j] and value > bestValue))) then
+					bestUUID = uuid
+					bestValues[j] = value
+					for k = j + 1, numOrderBy do
+						bestValues[k] = Util.ToIndexValue(private.GetResultFieldValue(self, readers[k], uuid, orderBy[k]))
+					end
+				end
+				break
+			elseif j == numOrderBy and uuid > bestUUID then
+				bestUUID = uuid
+			end
+		end
+	end
+	wipe(readers)
+	wipe(bestValues)
+	return bestUUID
 end
 
 function DatabaseQuery.__private:_FinalizeResults()
