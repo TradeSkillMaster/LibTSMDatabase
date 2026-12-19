@@ -1278,8 +1278,11 @@ end
 
 function DatabaseQuery.__private:_WipeResults()
 	wipe(self._optimization)
-	wipe(self._result)
-	self._result.count = 0
+	local result = self._result
+	for i = #result, 1, -1 do
+		result[i] = nil
+	end
+	result.count = 0
 	if self._updatesPaused > 0 and not self._inUpdateCallback then
 		self._queuedUpdate = true
 	end
