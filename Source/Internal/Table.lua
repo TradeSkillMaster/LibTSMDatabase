@@ -27,8 +27,6 @@ local private = {
 	uniqueTemp = {},
 	uuidsDescendingTemp = {},
 	rowIndexValuesTemp = {},
-	cachedIndexValuesTemp = {},
-	indexPositionsTemp = {},
 	distinctIndexValuesTemp = {},
 }
 local UNSORTABLE_INDEX_VALUE = {}
@@ -790,17 +788,15 @@ function DatabaseTable:BulkInsertEnd()
 			else
 				local trigramIndexLists = self._trigramIndexLists
 				wipe(trigramIndexLists)
-				assert(not next(private.indexTemp))
-				assert(not next(private.usedTrigramSubStrTemp))
+				local lastUUIDBySubStr = {}
 				for i = 1, #self._uuids do
 					local uuid = self._uuids[i]
 					local value = private.TrigramValueFunc(uuid, self, self._trigramIndexField)
-					private.indexTemp[uuid] = value
 					for word in String.SplitIterator(value, " ") do
 						for j = 1, #word - 2 do
 							local subStr = strsub(word, j, j + 2)
-							if private.usedTrigramSubStrTemp[subStr] ~= uuid then
-								private.usedTrigramSubStrTemp[subStr] = uuid
+							if lastUUIDBySubStr[subStr] ~= uuid then
+								lastUUIDBySubStr[subStr] = uuid
 								local list = trigramIndexLists[subStr]
 								if not list then
 									trigramIndexLists[subStr] = { uuid }
@@ -811,8 +807,6 @@ function DatabaseTable:BulkInsertEnd()
 						end
 					end
 				end
-				Table.WipeAndDeallocate(private.usedTrigramSubStrTemp)
-				Table.WipeAndDeallocate(private.indexTemp)
 				-- Sort all the trigram index lists
 				for _, list in pairs(trigramIndexLists) do
 					Table.Sort(list)
@@ -1101,11 +1095,9 @@ end
 
 function DatabaseTable.__private:_RebuildIndexList(field, uuidsDescending)
 	local rowValues = private.rowIndexValuesTemp
-	local cachedValues = private.cachedIndexValuesTemp
-	local positions = private.indexPositionsTemp
+	local cachedValues = {}
+	local positions = {}
 	local distinctValues = private.distinctIndexValuesTemp
-	wipe(cachedValues)
-	wipe(positions)
 	wipe(distinctValues)
 	local isSmartMap = self:_IsSmartMapField(field)
 	local isNumber = self._fieldTypeLookup[field] == "number"
@@ -1338,13 +1330,12 @@ function DatabaseTable.__private:_HandleSmartMapReaderUpdate(reader, changes)
 	if indexList then
 		-- Re-build the index
 		wipe(indexList)
-		assert(not next(private.indexTemp))
+		local indexValues = {}
 		for i, uuid in ipairs(self._uuids) do
 			indexList[i] = uuid
-			private.indexTemp[uuid] = self:_GetRowIndexValue(uuid, fieldName)
+			indexValues[uuid] = self:_GetRowIndexValue(uuid, fieldName)
 		end
-		Table.SortWithValueLookup(indexList, private.indexTemp)
-		Table.WipeAndDeallocate(private.indexTemp)
+		Table.SortWithValueLookup(indexList, indexValues)
 	end
 
 	local uniqueValues = self._uniques[fieldName]
@@ -1509,8 +1500,6 @@ end
 function private.DeallocateIndexRebuildTemp()
 	Table.WipeAndDeallocate(private.uuidsDescendingTemp)
 	Table.WipeAndDeallocate(private.rowIndexValuesTemp)
-	Table.WipeAndDeallocate(private.cachedIndexValuesTemp)
-	Table.WipeAndDeallocate(private.indexPositionsTemp)
 	Table.WipeAndDeallocate(private.distinctIndexValuesTemp)
 end
 
