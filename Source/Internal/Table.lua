@@ -89,7 +89,7 @@ function DatabaseTable.__private:__init(schema)
 	self._numStoredFields = 0
 	self._data = {}
 	self._uuids = {}
-	self._uuidToDataOffsetLookup = {} ---@type table<number,number?>
+	self._uuidToDataOffsetLookup = {} ---@type table<number,number>
 	self._smartMapInputLookup = {}
 	self._smartMapInputFields = {}
 	self._smartMapReaderLookup = {} ---@type table<string,SmartMapReader?>
