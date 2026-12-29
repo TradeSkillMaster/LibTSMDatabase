@@ -46,7 +46,6 @@ function DatabaseSchema.__private:__init()
 	self._trigramIndexField = nil
 end
 
----@built-name 1
 function DatabaseSchema.__private:_Acquire(name)
 	assert(type(name) == "string")
 	self._name = name
