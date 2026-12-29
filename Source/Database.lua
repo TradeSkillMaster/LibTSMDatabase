@@ -48,6 +48,7 @@ end)
 
 ---Gets a new DB schema object.
 ---@param name string The name of the schema
+---@built-name 1
 ---@return DatabaseSchema
 function Database.NewSchema(name)
 	return Schema.Get(name)
